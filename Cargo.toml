@@ -1,0 +1,28 @@
+[package]
+name = "lala-whisper"
+version = "0.1.0"
+edition = "2021"
+description = "Local CUDA-accelerated live voice dictation popup for Windows 11 powered by whisper.cpp"
+
+[dependencies]
+arboard = "3.4"
+cpal = "0.15"
+eframe = { version = "0.31", default-features = false, features = [
+    "default_fonts",
+    "glow",
+] }
+libloading = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+tray-icon = "0.19"
+ureq = { version = "2.12", default-features = false, features = ["native-tls"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }

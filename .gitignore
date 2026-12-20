@@ -1,0 +1,27 @@
+# Rust build output. Keep Cargo.lock tracked for reproducible app builds.
+/target/
+
+# Downloaded native libraries, models, and local reference headers.
+/runtime/
+/models/
+/vendor/
+
+# Machine-specific preferences and diagnostic output.
+/config.toml
+*.log
+*.dmp
+
+# Local secrets.
+.env
+.env.*
+!.env.example
+
+# Editor and operating system files.
+/.vs/
+/.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
