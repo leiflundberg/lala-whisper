@@ -9,7 +9,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 use std::thread;
@@ -17,6 +17,7 @@ use std::thread;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
 };
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows_sys::Win32::System::Registry::{
@@ -33,7 +34,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST,
     SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WM_NULL,
+    SW_SHOWNA, WM_NULL,
 };
 
 const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -48,6 +49,8 @@ pub const WINDOW_TITLE: &str = "Lala Whisper";
 static APP_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Foreground `HWND` captured right before `wake_app_window_if_hidden` shows our popup.
 static SAVED_PREV_FOREGROUND_HWND: AtomicIsize = AtomicIsize::new(0);
+/// `true` while the popup is "hidden" via DWM cloaking (see [`hide_app_window_win32`]).
+static APP_CLOAKED: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn enum_thread_wnd_proc(hwnd: HWND, _lparam: LPARAM) -> BOOL {
     let mut buf = [0u16; 128];
@@ -64,6 +67,10 @@ unsafe extern "system" fn enum_thread_wnd_proc(hwnd: HWND, _lparam: LPARAM) -> B
 
 /// Discovers and caches the `eframe` viewport `HWND` owned by the calling UI thread.
 pub fn register_current_thread_app_hwnd() {
+    // Called every frame from `update()`: skip the `EnumThreadWindows` scan once cached.
+    if APP_HWND.load(Ordering::SeqCst) != 0 {
+        return;
+    }
     unsafe {
         let tid = GetCurrentThreadId();
         EnumThreadWindows(tid, Some(enum_thread_wnd_proc), 0);
@@ -100,11 +107,12 @@ pub fn wake_app_window_if_hidden() {
         if hwnd.is_null() {
             return;
         }
-        if IsWindowVisible(hwnd) == 0 {
+        if is_app_window_hidden() {
             let fg = GetForegroundWindow();
             if !fg.is_null() && fg != hwnd {
                 SAVED_PREV_FOREGROUND_HWND.store(fg as isize, Ordering::SeqCst);
             }
+            uncloak_app_window(hwnd);
             ShowWindowAsync(hwnd, SW_RESTORE);
             ShowWindowAsync(hwnd, SW_SHOW);
         }
@@ -121,7 +129,7 @@ fn trigger_reliable_wakeup(wakeup: &(dyn Fn() + Send + Sync)) {
         thread::sleep(std::time::Duration::from_millis(25));
         unsafe {
             let hwnd = resolve_app_hwnd();
-            if !hwnd.is_null() && IsWindowVisible(hwnd) != 0 {
+            if !hwnd.is_null() && !is_app_window_hidden() {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 PostMessageW(hwnd, WM_NULL, 0, 0);
             }
@@ -142,11 +150,67 @@ pub fn post_wakeup_message() {
     }
 }
 
+/// Returns `true` if the popup is currently hidden (cloaked or not `WS_VISIBLE`).
+pub fn is_app_window_hidden() -> bool {
+    let hwnd = resolve_app_hwnd();
+    if hwnd.is_null() {
+        return true;
+    }
+    APP_CLOAKED.load(Ordering::SeqCst) || unsafe { IsWindowVisible(hwnd) == 0 }
+}
+
+fn set_dwm_cloak(hwnd: HWND, cloak: bool) -> bool {
+    let value: BOOL = cloak.into();
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK as u32,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    };
+    hr >= 0
+}
+
+fn uncloak_app_window(hwnd: HWND) {
+    if APP_CLOAKED.swap(false, Ordering::SeqCst) {
+        set_dwm_cloak(hwnd, false);
+    }
+}
+
+/// Hides the popup to the tray WITHOUT `SW_HIDE`.
+///
+/// Why cloaking instead of `ShowWindow(SW_HIDE)`?
+/// eframe 0.31 sets `ControlFlow::Poll` right before `window.request_redraw()` and only resets it
+/// to `Wait` once the frame is painted. Windows never delivers `WM_PAINT` to an `SW_HIDE`-den
+/// window, so any repaint request while hidden (focus-lost event, worker wakeups, a pending
+/// `request_repaint_after`) left winit busy-polling forever -> one CPU core pinned at 100%.
+///
+/// A DWM-cloaked window keeps `WS_VISIBLE`, so redraws complete normally (and `update()` returns
+/// early without scheduling more), yet it is invisible, not hit-testable, and excluded from the
+/// taskbar / Alt-Tab.
 pub fn hide_app_window_win32() {
+    let hwnd = resolve_app_hwnd();
+    if hwnd.is_null() {
+        return;
+    }
+    let already_cloaked = APP_CLOAKED.load(Ordering::SeqCst);
+    if !already_cloaked {
+        if !set_dwm_cloak(hwnd, true) {
+            // DWM unavailable: fall back to classic hiding.
+            unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return;
+        }
+        APP_CLOAKED.store(true, Ordering::SeqCst);
+    }
     unsafe {
-        let hwnd = resolve_app_hwnd();
-        if !hwnd.is_null() {
+        // An invisible window must never keep keyboard focus. `SW_HIDE` makes Windows activate the
+        // next window in z-order; `SW_SHOWNA` then restores `WS_VISIBLE` (still cloaked) without
+        // re-activating, so `WM_PAINT` keeps flowing. Also covers eframe's post-first-frame
+        // `set_visible(true)` on `--background` startup.
+        if !already_cloaked || GetForegroundWindow() == hwnd || IsWindowVisible(hwnd) == 0 {
             ShowWindow(hwnd, SW_HIDE);
+            ShowWindow(hwnd, SW_SHOWNA);
         }
     }
 }
@@ -267,7 +331,7 @@ pub fn spawn_right_ctrl_space_hook(tx: Sender<()>, wakeup: impl Fn() + Send + Sy
                         if !space_latched {
                             space_latched = true;
                             let _ = tx.send(());
-                            let was_hidden = IsWindowVisible(resolve_app_hwnd()) == 0;
+                            let was_hidden = is_app_window_hidden();
                             if was_hidden {
                                 wake_app_window_if_hidden();
                             } else {
@@ -320,6 +384,7 @@ pub fn bring_app_window_to_foreground() {
     unsafe {
         let hwnd = resolve_app_hwnd();
         if !hwnd.is_null() {
+            uncloak_app_window(hwnd);
             force_hwnd_to_foreground(hwnd, true);
         }
     }
