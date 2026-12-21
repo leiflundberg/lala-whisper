@@ -31,10 +31,11 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_RCONTROL, VK_SPACE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumThreadWindows, FindWindowW, GetForegroundWindow, GetSystemMetrics,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow, ShowWindowAsync, HWND_TOPMOST,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
-    SW_SHOWNA, WM_NULL,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, ShowWindowAsync, GWL_EXSTYLE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, WM_NULL, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
 };
 
 const RUN_REG_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -172,9 +173,43 @@ fn set_dwm_cloak(hwnd: HWND, cloak: bool) -> bool {
     hr >= 0
 }
 
+/// Toggles `WS_EX_TOOLWINDOW` (and the inverse `WS_EX_APPWINDOW`), which is what actually removes
+/// a window from the taskbar and Alt-Tab (DWM cloaking alone does not). The taskbar only re-reads
+/// this style when the window is hidden and shown again, so callers must follow up with a
+/// hide/show cycle.
+fn set_tool_window_style(hwnd: HWND, tool: bool) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let new_ex = if tool {
+            (ex | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW
+        } else {
+            (ex & !WS_EX_TOOLWINDOW) | WS_EX_APPWINDOW
+        };
+        if new_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex as isize);
+            return true;
+        }
+        false
+    }
+}
+
+/// Reverses [`hide_app_window_win32`]: restores taskbar/Alt-Tab presence and removes the cloak.
+/// Leaves the window `SW_HIDE`-den so the caller's subsequent `SW_SHOW` re-registers the taskbar
+/// button.
 fn uncloak_app_window(hwnd: HWND) {
     if APP_CLOAKED.swap(false, Ordering::SeqCst) {
+        set_tool_window_style(hwnd, false);
         set_dwm_cloak(hwnd, false);
+        unsafe {
+            let owner_thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            if owner_thread == GetCurrentThreadId() {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                // Never block a background thread on the UI thread; queued before the caller's
+                // `ShowWindowAsync(SW_SHOW)` so ordering is preserved.
+                ShowWindowAsync(hwnd, SW_HIDE);
+            }
+        }
     }
 }
 
@@ -187,8 +222,8 @@ fn uncloak_app_window(hwnd: HWND) {
 /// `request_repaint_after`) left winit busy-polling forever -> one CPU core pinned at 100%.
 ///
 /// A DWM-cloaked window keeps `WS_VISIBLE`, so redraws complete normally (and `update()` returns
-/// early without scheduling more), yet it is invisible, not hit-testable, and excluded from the
-/// taskbar / Alt-Tab.
+/// early without scheduling more), yet it is invisible and not hit-testable. `WS_EX_TOOLWINDOW`
+/// is added at the same time to drop it from the taskbar and Alt-Tab.
 pub fn hide_app_window_win32() {
     let hwnd = resolve_app_hwnd();
     if hwnd.is_null() {
@@ -203,12 +238,19 @@ pub fn hide_app_window_win32() {
         }
         APP_CLOAKED.store(true, Ordering::SeqCst);
     }
+    // Re-checked on every hidden frame: winit rewrites `GWL_EXSTYLE` on its own (e.g. eframe's
+    // post-first-frame `set_visible(true)` on `--background` startup), dropping our tool-window bit.
+    let style_changed = set_tool_window_style(hwnd, true);
     unsafe {
         // An invisible window must never keep keyboard focus. `SW_HIDE` makes Windows activate the
         // next window in z-order; `SW_SHOWNA` then restores `WS_VISIBLE` (still cloaked) without
         // re-activating, so `WM_PAINT` keeps flowing. Also covers eframe's post-first-frame
         // `set_visible(true)` on `--background` startup.
-        if !already_cloaked || GetForegroundWindow() == hwnd || IsWindowVisible(hwnd) == 0 {
+        if !already_cloaked
+            || style_changed
+            || GetForegroundWindow() == hwnd
+            || IsWindowVisible(hwnd) == 0
+        {
             ShowWindow(hwnd, SW_HIDE);
             ShowWindow(hwnd, SW_SHOWNA);
         }
