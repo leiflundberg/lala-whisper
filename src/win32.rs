@@ -17,7 +17,10 @@ use std::thread;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, BOOL, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, RECT,
 };
-use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_CLOAK};
+use windows_sys::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_CLOAK, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+};
 use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::System::LibraryLoader::SetDllDirectoryW;
 use windows_sys::Win32::System::Registry::{
@@ -82,6 +85,53 @@ pub fn register_current_thread_app_hwnd() {
                 APP_HWND.store(hwnd as isize, Ordering::SeqCst);
             }
         }
+    }
+    let found = APP_HWND.load(Ordering::SeqCst);
+    if found != 0 {
+        apply_monochrome_titlebar(found as HWND);
+    }
+}
+
+/// Applies a matte black-and-white Windows 11 title bar so native window chrome matches the
+/// muted monochrome UI. Silently ignored on older Windows builds that lack these DWM attributes.
+fn apply_monochrome_titlebar(hwnd: HWND) {
+    unsafe {
+        let dark: BOOL = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            std::ptr::from_ref(&dark).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+        // Win32 COLORREF is 0x00BBGGRR.
+        let caption_color: u32 = 0x000D_0D0D;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR as u32,
+            std::ptr::from_ref(&caption_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let text_color: u32 = 0x009E_9E9E;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TEXT_COLOR as u32,
+            std::ptr::from_ref(&text_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let border_color: u32 = 0x0026_2626;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            std::ptr::from_ref(&border_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let corner_pref = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            std::ptr::from_ref(&corner_pref).cast(),
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 }
 
@@ -480,13 +530,13 @@ unsafe fn force_hwnd_to_foreground(hwnd: HWND, make_topmost: bool) {
 
 // --- Windows Startup Registration (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`) ---
 
-pub fn is_registered_in_startup() -> bool {
+pub fn registered_startup_command() -> Option<String> {
     let subkey = to_wide_null(OsStr::new(RUN_REG_SUBKEY));
     let val_name = to_wide_null(OsStr::new(RUN_REG_VALUE_NAME));
     unsafe {
         let mut hkey: HKEY = std::ptr::null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
-            return false;
+            return None;
         }
         let mut data_len: u32 = 0;
         let status = RegQueryValueExW(
@@ -497,12 +547,45 @@ pub fn is_registered_in_startup() -> bool {
             std::ptr::null_mut(),
             &mut data_len,
         );
+        if status != 0 || data_len < 2 {
+            RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (data_len as usize).div_ceil(2)];
+        let status = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast::<u8>(),
+            &mut data_len,
+        );
         RegCloseKey(hkey);
-        status == 0 && data_len > 0
+        if status != 0 {
+            return None;
+        }
+        while buf.last() == Some(&0) {
+            buf.pop();
+        }
+        let text = String::from_utf16_lossy(&buf);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
     }
 }
 
+pub fn is_registered_in_startup() -> bool {
+    registered_startup_command().is_some()
+}
+
 pub fn set_registered_in_startup(enable: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve current_exe: {e}"))?;
+    set_registered_in_startup_for_exe(enable, &exe)
+}
+
+pub fn set_registered_in_startup_for_exe(enable: bool, exe: &Path) -> Result<(), String> {
     let subkey = to_wide_null(OsStr::new(RUN_REG_SUBKEY));
     let val_name = to_wide_null(OsStr::new(RUN_REG_VALUE_NAME));
     unsafe {
@@ -519,8 +602,6 @@ pub fn set_registered_in_startup(enable: bool) -> Result<(), String> {
         }
 
         if enable {
-            let exe =
-                std::env::current_exe().map_err(|e| format!("Cannot resolve current_exe: {e}"))?;
             // Pass `--background` when Windows boots so it starts quietly in the system tray
             // with the Whisper model pre-warmed in VRAM!
             let cmd = format!("\"{}\" --background", exe.display());

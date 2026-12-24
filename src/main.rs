@@ -2,14 +2,12 @@
 
 mod app;
 mod audio;
-mod config;
 mod ffi;
-mod models;
 mod transcriber;
 mod tray;
-mod win32;
 
 use eframe::egui::{IconData, Vec2, ViewportBuilder, WindowLevel};
+use lala_whisper::win32;
 use std::sync::mpsc;
 
 fn main() -> eframe::Result<()> {
@@ -18,13 +16,15 @@ fn main() -> eframe::Result<()> {
         .iter()
         .any(|a| a == "--background" || a == "--minimized");
 
-    // Auto-enable Windows Startup on first run if requested via `--install-startup`.
+    // Auto-enable/disable Windows Startup if requested via CLI flags.
     if args.iter().any(|a| a == "--install-startup") {
         let _ = win32::set_registered_in_startup(true);
+    } else if args.iter().any(|a| a == "--uninstall-startup") {
+        let _ = win32::set_registered_in_startup(false);
     }
 
     // Ensure only a single tray daemon instance runs (avoiding duplicate VRAM usage).
-    // If already running, signal the existing daemon to pop up its window immediately!
+    // If already running, signal the existing daemon to pop up its window immediately.
     let (ext_tx, ext_rx) = mpsc::channel::<()>();
     let Some(_instance_guard) = win32::acquire_single_instance(move || {
         let _ = ext_tx.send(());
@@ -35,8 +35,8 @@ fn main() -> eframe::Result<()> {
     let (icon_rgba, icon_w, icon_h) = tray::build_rgba_icon_pixels();
     let viewport = ViewportBuilder::default()
         .with_title(win32::WINDOW_TITLE)
-        .with_inner_size(Vec2::new(620.0, 310.0))
-        .with_min_inner_size(Vec2::new(500.0, 260.0))
+        .with_inner_size(Vec2::new(540.0, 210.0))
+        .with_min_inner_size(Vec2::new(360.0, 140.0))
         .with_always_on_top()
         .with_window_level(WindowLevel::AlwaysOnTop)
         .with_icon(IconData {

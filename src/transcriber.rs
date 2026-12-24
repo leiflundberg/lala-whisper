@@ -14,18 +14,6 @@ use std::time::{Duration, Instant};
 /// Commands sent from the UI / hotkey controller to the inference thread.
 #[derive(Debug)]
 pub enum TranscriberCommand {
-    /// Load or hot-swap a model file into VRAM.
-    LoadModel {
-        model_path: PathBuf,
-        model_name: String,
-        use_gpu: bool,
-    },
-    /// Update decoding options (`language`, `cpu_threads`, `initial_prompt`).
-    UpdateOptions {
-        language: String,
-        cpu_threads: i32,
-        initial_prompt: String,
-    },
     /// Reset live streaming buffers when starting a fresh dictation session.
     ResetSession,
     /// Flush any remaining uncommitted audio immediately (e.g. right when user clicks Copy & Close),
@@ -42,24 +30,16 @@ pub enum TranscriberEvent {
     ModelLoading {
         model_name: String,
     },
-    ModelReady {
-        model_name: String,
-        using_gpu: bool,
-        is_multilingual: bool,
-        whisper_version: String,
-        gpu_device: Option<String>,
-    },
+    ModelReady,
     ModelError {
         error: String,
     },
     /// Updated live transcript:
-    /// - `committed_delta`: newly finalized text chunk to append permanently to the user's text box.
+    /// - `committed_delta`: newly finalized text chunk to append permanently to the text area.
     /// - `provisional`: in-flight live words currently being spoken (replaces prior provisional tail).
-    /// - `latency_ms`: duration of the latest GPU/CPU decode pass.
     TranscriptUpdate {
         committed_delta: Option<String>,
         provisional: String,
-        latency_ms: u32,
     },
 }
 
@@ -91,10 +71,10 @@ pub fn spawn_transcriber_worker(
         runtime_dir,
         initial_model_path,
         initial_model_name,
-        mut use_gpu,
-        mut language,
-        mut cpu_threads,
-        mut initial_prompt,
+        use_gpu,
+        language,
+        cpu_threads,
+        initial_prompt,
     } = init;
     let (cmd_tx, cmd_rx) = mpsc::channel::<TranscriberCommand>();
     let (evt_tx, evt_rx) = mpsc::channel::<TranscriberEvent>();
@@ -118,20 +98,14 @@ pub fn spawn_transcriber_worker(
                     return;
                 }
             };
-            let whisper_version = lib.version();
-            let gpu_device = lib.gpu_device_description().map(str::to_string);
+            let _whisper_version = lib.version();
+            let _gpu_device = lib.gpu_device_description().map(str::to_string);
             let _sys_info = lib.system_info();
 
             let mut active_model: Option<LoadedWhisperModel<'_>> =
                 match LoadedWhisperModel::load(&lib, &initial_model_path, use_gpu) {
                     Ok(m) => {
-                        emit(TranscriberEvent::ModelReady {
-                            model_name: initial_model_name,
-                            using_gpu: m.using_gpu,
-                            is_multilingual: m.is_multilingual,
-                            whisper_version: whisper_version.clone(),
-                            gpu_device: gpu_device.clone(),
-                        });
+                        emit(TranscriberEvent::ModelReady);
                         Some(m)
                     }
                     Err(e) => {
@@ -161,48 +135,7 @@ pub fn spawn_transcriber_worker(
                         emit(TranscriberEvent::TranscriptUpdate {
                             committed_delta: None,
                             provisional: String::new(),
-                            latency_ms: 0,
                         });
-                        continue;
-                    }
-                    Ok(TranscriberCommand::UpdateOptions {
-                        language: lang,
-                        cpu_threads: threads,
-                        initial_prompt: prompt,
-                    }) => {
-                        language = lang;
-                        cpu_threads = threads;
-                        initial_prompt = prompt;
-                        continue;
-                    }
-                    Ok(TranscriberCommand::LoadModel {
-                        model_path,
-                        model_name,
-                        use_gpu: gpu,
-                    }) => {
-                        use_gpu = gpu;
-                        // Drop old model FIRST so VRAM on the 4 GB T1200 is freed before allocating the new one!
-                        active_model = None;
-                        emit(TranscriberEvent::ModelLoading {
-                            model_name: model_name.clone(),
-                        });
-                        match LoadedWhisperModel::load(&lib, &model_path, use_gpu) {
-                            Ok(m) => {
-                                emit(TranscriberEvent::ModelReady {
-                                    model_name,
-                                    using_gpu: m.using_gpu,
-                                    is_multilingual: m.is_multilingual,
-                                    whisper_version: whisper_version.clone(),
-                                    gpu_device: gpu_device.clone(),
-                                });
-                                active_model = Some(m);
-                            }
-                            Err(e) => {
-                                emit(TranscriberEvent::ModelError { error: e });
-                            }
-                        }
-                        last_decoded_len = 0;
-                        had_speech_in_chunk = false;
                         continue;
                     }
                     Ok(TranscriberCommand::FlushFinal { reply }) => {
@@ -211,7 +144,6 @@ pub fn spawn_transcriber_worker(
                             if snapshot.len() >= MIN_DECODE_SAMPLES
                                 && has_speech_energy(&snapshot, SPEECH_RMS_THRESHOLD)
                             {
-                                let t0 = Instant::now();
                                 if let Ok(segs) = model.transcribe(
                                     &snapshot,
                                     Some(&language),
@@ -219,18 +151,15 @@ pub fn spawn_transcriber_worker(
                                     non_empty(&initial_prompt),
                                 ) {
                                     let text = clean_segments_text(&segs);
-                                    let latency_ms = t0.elapsed().as_millis() as u32;
                                     if !text.is_empty() {
                                         emit(TranscriberEvent::TranscriptUpdate {
                                             committed_delta: Some(text),
                                             provisional: String::new(),
-                                            latency_ms,
                                         });
                                     } else {
                                         emit(TranscriberEvent::TranscriptUpdate {
                                             committed_delta: None,
                                             provisional: String::new(),
-                                            latency_ms,
                                         });
                                     }
                                 }
@@ -238,7 +167,6 @@ pub fn spawn_transcriber_worker(
                                 emit(TranscriberEvent::TranscriptUpdate {
                                     committed_delta: None,
                                     provisional: String::new(),
-                                    latency_ms: 0,
                                 });
                             }
                         }
@@ -298,7 +226,6 @@ pub fn spawn_transcriber_worker(
                     );
 
                 last_decode_at = Instant::now();
-                let t0 = Instant::now();
                 let segs = match model.transcribe(
                     &snapshot,
                     Some(&language),
@@ -308,7 +235,6 @@ pub fn spawn_transcriber_worker(
                     Ok(s) => s,
                     Err(_) => continue,
                 };
-                let latency_ms = t0.elapsed().as_millis() as u32;
                 last_decoded_len = snapshot.len();
 
                 if trailing_silence {
@@ -325,7 +251,6 @@ pub fn spawn_transcriber_worker(
                             Some(committed)
                         },
                         provisional: String::new(),
-                        latency_ms,
                     });
                 } else if snapshot.len() >= MAX_WINDOW_SAMPLES && segs.len() >= 2 {
                     // User has been speaking non-stop for >22s: commit all completed segments except the last one
@@ -346,13 +271,11 @@ pub fn spawn_transcriber_worker(
                                 Some(prefix_text)
                             },
                             provisional: tail_text,
-                            latency_ms,
                         });
                     } else {
                         emit(TranscriberEvent::TranscriptUpdate {
                             committed_delta: None,
                             provisional: clean_segments_text(&segs),
-                            latency_ms,
                         });
                     }
                 } else {
@@ -361,7 +284,6 @@ pub fn spawn_transcriber_worker(
                     emit(TranscriberEvent::TranscriptUpdate {
                         committed_delta: None,
                         provisional: live_text,
-                        latency_ms,
                     });
                 }
             }

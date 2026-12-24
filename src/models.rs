@@ -1,10 +1,8 @@
-//! Whisper model catalog, local `models/` folder scanner, and background streaming downloader.
+//! Whisper model catalog, local `models/` folder scanner, and CLI model downloader.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
-use std::thread;
 
 #[derive(Debug, Clone)]
 pub struct ModelCatalogEntry {
@@ -153,124 +151,92 @@ pub fn discover_models(models_dir: &Path) -> Vec<AvailableModel> {
     list
 }
 
-#[derive(Debug, Clone)]
-pub enum DownloadEvent {
-    Progress {
-        filename: String,
-        downloaded_bytes: u64,
-        total_bytes: Option<u64>,
-    },
-    Finished {
-        filename: String,
-        path: PathBuf,
-    },
-    Failed {
-        filename: String,
-        error: String,
-    },
+/// Returns the short CLI name of a model filename (e.g. `ggml-small.en.bin` -> `small.en`).
+pub fn short_model_name(filename: &str) -> &str {
+    filename
+        .trim_start_matches("ggml-")
+        .trim_end_matches(".bin")
 }
 
-/// Downloads a model from HuggingFace in a background thread to `<filename>.part` and renames
-/// atomically upon completion.
-pub fn spawn_model_download(
-    url: &'static str,
-    models_dir: PathBuf,
-    filename: String,
-    tx: Sender<DownloadEvent>,
-) {
-    thread::Builder::new()
-        .name(format!("dl-{filename}"))
-        .spawn(move || {
-            if let Err(e) = fs::create_dir_all(&models_dir) {
-                let _ = tx.send(DownloadEvent::Failed {
-                    filename,
-                    error: format!("Cannot create models dir: {e}"),
-                });
-                return;
-            }
+/// Finds a curated catalog entry matching either its full filename or shorthand name
+/// (e.g. `small.en`, `ggml-small.en.bin`, `large-v3-turbo-q5_0`).
+pub fn find_catalog_entry(query: &str) -> Option<&'static ModelCatalogEntry> {
+    let q = query.trim();
+    MODEL_CATALOG.iter().find(|entry| {
+        entry.filename.eq_ignore_ascii_case(q)
+            || short_model_name(entry.filename).eq_ignore_ascii_case(q)
+    })
+}
 
-            let part_path = models_dir.join(format!("{filename}.part"));
-            let final_path = models_dir.join(&filename);
-
-            let resp = match ureq::get(url).set("User-Agent", "lala-whisper/0.1").call() {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.send(DownloadEvent::Failed {
-                        filename,
-                        error: format!("Download request failed: {e}"),
-                    });
-                    return;
-                }
-            };
-
-            let total_bytes = resp
-                .header("Content-Length")
-                .and_then(|h| h.parse::<u64>().ok());
-
-            let mut reader = resp.into_reader();
-            let mut file = match File::create(&part_path) {
-                Ok(f) => f,
-                Err(e) => {
-                    let _ = tx.send(DownloadEvent::Failed {
-                        filename,
-                        error: format!("Failed to open {}: {e}", part_path.display()),
-                    });
-                    return;
-                }
-            };
-
-            let mut buf = vec![0u8; 128 * 1024];
-            let mut downloaded: u64 = 0;
-            let mut last_report: u64 = 0;
-
-            loop {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Err(e) = file.write_all(&buf[..n]) {
-                            let _ = fs::remove_file(&part_path);
-                            let _ = tx.send(DownloadEvent::Failed {
-                                filename,
-                                error: format!("Disk write error: {e}"),
-                            });
-                            return;
-                        }
-                        downloaded += n as u64;
-                        if downloaded - last_report >= 512 * 1024 {
-                            last_report = downloaded;
-                            let _ = tx.send(DownloadEvent::Progress {
-                                filename: filename.clone(),
-                                downloaded_bytes: downloaded,
-                                total_bytes,
-                            });
-                        }
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&part_path);
-                        let _ = tx.send(DownloadEvent::Failed {
-                            filename,
-                            error: format!("Network read error: {e}"),
-                        });
-                        return;
-                    }
-                }
-            }
-
-            drop(file);
-            if let Err(e) = fs::rename(&part_path, &final_path) {
-                let _ = tx.send(DownloadEvent::Failed {
-                    filename,
-                    error: format!("Failed to finalize model file: {e}"),
-                });
-                return;
-            }
-
-            let _ = tx.send(DownloadEvent::Finished {
-                filename,
-                path: final_path,
-            });
+/// Resolves a user-provided model name or shorthand to an installed filename in `models_dir`.
+pub fn resolve_installed_model(models_dir: &Path, query: &str) -> Option<String> {
+    let q = query.trim();
+    discover_models(models_dir)
+        .into_iter()
+        .find(|m| {
+            m.installed
+                && (m.filename.eq_ignore_ascii_case(q)
+                    || short_model_name(&m.filename).eq_ignore_ascii_case(q))
         })
-        .expect("spawn model download thread");
+        .map(|m| m.filename)
+}
+
+/// Downloads a catalog model synchronously to `<filename>.part` and renames atomically upon
+/// completion, calling `on_progress(downloaded_bytes, total_bytes)` periodically.
+pub fn download_model(
+    entry: &ModelCatalogEntry,
+    models_dir: &Path,
+    mut on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(models_dir).map_err(|e| format!("Cannot create models dir: {e}"))?;
+
+    let part_path = models_dir.join(format!("{}.part", entry.filename));
+    let final_path = models_dir.join(entry.filename);
+
+    let resp = ureq::get(entry.download_url)
+        .set("User-Agent", "lala-whisper/0.1")
+        .call()
+        .map_err(|e| format!("Download request failed: {e}"))?;
+
+    let total_bytes = resp
+        .header("Content-Length")
+        .and_then(|h| h.parse::<u64>().ok());
+
+    let mut reader = resp.into_reader();
+    let mut file = File::create(&part_path)
+        .map_err(|e| format!("Failed to open {}: {e}", part_path.display()))?;
+
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut downloaded: u64 = 0;
+    let mut last_report: u64 = 0;
+
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    let _ = fs::remove_file(&part_path);
+                    return Err(format!("Disk write error: {e}"));
+                }
+                downloaded += n as u64;
+                if downloaded - last_report >= 512 * 1024 {
+                    last_report = downloaded;
+                    on_progress(downloaded, total_bytes);
+                }
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&part_path);
+                return Err(format!("Network read error: {e}"));
+            }
+        }
+    }
+
+    on_progress(downloaded, total_bytes);
+    drop(file);
+    fs::rename(&part_path, &final_path)
+        .map_err(|e| format!("Failed to finalize model file: {e}"))?;
+
+    Ok(final_path)
 }
 
 #[cfg(test)]
@@ -285,5 +251,14 @@ mod tests {
             assert!(entry.download_url.starts_with("https://huggingface.co/"));
             assert!(entry.approx_vram_mb < 4096);
         }
+    }
+
+    #[test]
+    fn resolves_catalog_by_shorthand_and_filename() {
+        let by_short = find_catalog_entry("small.en").expect("find by shorthand");
+        assert_eq!(by_short.filename, "ggml-small.en.bin");
+
+        let by_full = find_catalog_entry("ggml-large-v3-turbo-q5_0.bin").expect("find by filename");
+        assert_eq!(short_model_name(by_full.filename), "large-v3-turbo-q5_0");
     }
 }

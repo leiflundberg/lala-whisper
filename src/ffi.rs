@@ -261,7 +261,7 @@ impl WhisperLib {
     /// Loads `whisper.dll` from `runtime_dir` after configuring the Windows DLL search directory
     /// so sibling `ggml-cuda.dll`, `cublas64_12.dll`, and `cudart64_12.dll` load cleanly.
     pub fn load(runtime_dir: &Path) -> Result<Self, String> {
-        crate::win32::set_dll_search_dir(runtime_dir);
+        lala_whisper::win32::set_dll_search_dir(runtime_dir);
 
         let dll_path: PathBuf = runtime_dir.join("whisper.dll");
         if !dll_path.exists() {
@@ -474,6 +474,7 @@ pub struct LoadedWhisperModel<'a> {
     lib: &'a WhisperLib,
     ctx: *mut WhisperContext,
     pub is_multilingual: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub using_gpu: bool,
 }
 
@@ -633,7 +634,7 @@ impl Drop for LoadedWhisperModel<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{models_dir, runtime_dir};
+    use lala_whisper::config::{models_dir, runtime_dir};
 
     #[test]
     fn abi_layout_and_cuda_backend_smoke_test() {
