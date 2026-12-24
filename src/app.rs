@@ -40,8 +40,10 @@ enum EngineStatus {
 pub struct LalaWhisperApp {
     config: AppConfig,
     audio: Arc<SharedAudioBuffer>,
-    _mic: Option<MicCapture>,
-    mic_status: Result<String, String>,
+    /// Live microphone stream. Only `Some` while actively dictating so Windows does not
+    /// report "Microphone in use" while the popup is hidden in the background.
+    mic: Option<MicCapture>,
+    mic_error: Option<String>,
 
     transcriber_tx: Sender<TranscriberCommand>,
     transcriber_rx: Receiver<TranscriberEvent>,
@@ -85,13 +87,6 @@ impl LalaWhisperApp {
         };
 
         let audio = Arc::new(SharedAudioBuffer::new());
-        let (mic, mic_status) = match MicCapture::start_default(Arc::clone(&audio)) {
-            Ok(m) => {
-                let name = m.device_name.clone();
-                (Some(m), Ok(name))
-            }
-            Err(e) => (None, Err(e)),
-        };
 
         let m_dir = models_dir();
         let r_dir = runtime_dir();
@@ -123,8 +118,8 @@ impl LalaWhisperApp {
         let mut app = Self {
             config,
             audio,
-            _mic: mic,
-            mic_status,
+            mic: None,
+            mic_error: None,
             transcriber_tx,
             transcriber_rx,
             hotkey_rx,
@@ -161,6 +156,28 @@ impl LalaWhisperApp {
         }
         let _ = self.transcriber_tx.send(TranscriberCommand::ResetSession);
         self.audio.set_recording(true);
+        self.open_mic();
+    }
+
+    /// Opens the default microphone stream on demand (re-resolving the default device each time).
+    fn open_mic(&mut self) {
+        if self.mic.is_some() {
+            return;
+        }
+        match MicCapture::start_default(Arc::clone(&self.audio)) {
+            Ok(m) => {
+                self.mic = Some(m);
+                self.mic_error = None;
+            }
+            Err(e) => {
+                self.mic_error = Some(e);
+            }
+        }
+    }
+
+    /// Drops the microphone stream, fully releasing the capture device.
+    fn close_mic(&mut self) {
+        self.mic = None;
     }
 
     fn show_popup(&mut self, ctx: &egui::Context) {
@@ -182,6 +199,7 @@ impl LalaWhisperApp {
 
     fn hide_popup(&mut self, _ctx: &egui::Context, restore_prev_window: bool) {
         self.audio.set_recording(false);
+        self.close_mic();
         self.audio.clear_samples();
         self.window_visible = false;
         self.needs_win32_focus_bump = 0;
@@ -247,6 +265,11 @@ impl LalaWhisperApp {
                 SecondHotkeyAction::TogglePause => {
                     let next = !self.audio.is_recording();
                     self.audio.set_recording(next);
+                    if next {
+                        self.open_mic();
+                    } else {
+                        self.close_mic();
+                    }
                     if !next && !self.provisional_text.is_empty() {
                         self.committed_text = self.full_transcript();
                         self.provisional_text.clear();
@@ -326,6 +349,7 @@ impl eframe::App for LalaWhisperApp {
                 TrayAction::Quit => {
                     self.allow_process_quit = true;
                     self.audio.set_recording(false);
+                    self.close_mic();
                     let _ = self.transcriber_tx.send(TranscriberCommand::Shutdown);
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                     return;
@@ -379,7 +403,7 @@ impl eframe::App for LalaWhisperApp {
 impl LalaWhisperApp {
     /// Only displays a minimal muted line when the model is still loading or an error occurs.
     fn render_status_if_needed(&self, ui: &mut egui::Ui) {
-        if let Err(ref mic_err) = self.mic_status {
+        if let Some(ref mic_err) = self.mic_error {
             ui.label(
                 RichText::new(format!("Microphone error: {mic_err}"))
                     .size(12.0)

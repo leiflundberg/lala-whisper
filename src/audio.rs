@@ -203,9 +203,11 @@ pub fn downmix_to_mono<T>(
 }
 
 /// Owns the active `cpal::Stream` capturing from the default Windows microphone.
+///
+/// The capture device is held open only while this value is alive; dropping it releases
+/// the microphone (and clears the Windows "Microphone in use" tray indicator).
 pub struct MicCapture {
     _stream: Stream,
-    pub device_name: String,
 }
 
 impl MicCapture {
@@ -214,10 +216,6 @@ impl MicCapture {
         let device = host
             .default_input_device()
             .ok_or_else(|| "No default microphone input device found in Windows".to_string())?;
-        let device_name = device
-            .name()
-            .unwrap_or_else(|_| "Default Microphone".to_string());
-
         let supported = device
             .default_input_config()
             .map_err(|e| format!("Failed to query microphone config: {e}"))?;
@@ -311,10 +309,7 @@ impl MicCapture {
             .play()
             .map_err(|e| format!("Failed to start microphone stream: {e}"))?;
 
-        Ok(Self {
-            _stream: stream,
-            device_name,
-        })
+        Ok(Self { _stream: stream })
     }
 }
 
